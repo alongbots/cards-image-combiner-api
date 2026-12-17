@@ -1,5 +1,5 @@
 from flask import Flask, request, send_file
-from PIL import Image, ImageFile
+from PIL import Image, ImageFile, ImageOps
 import requests
 import io
 import tempfile
@@ -9,6 +9,21 @@ import numpy as np
 from flask_cors import CORS
 import urllib3
 import time
+import base64
+import html
+import re
+from urllib.parse import urljoin, urlparse, unquote
+
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+except ImportError:
+    pass
+
+try:
+    import cairosvg
+except ImportError:
+    cairosvg = None
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 ImageFile.LOAD_TRUNCATED_IMAGES = True
@@ -35,8 +50,11 @@ def extract_frame_from_video(video_content, ext=".webm"):
     # Detect true format via magic bytes
     if video_content.startswith(b'\x1a\x45\xdf\xa3'):
         candidates = [".webm", ".mkv", ".mp4"]
-    elif len(video_content) > 8 and video_content[4:8] == b'ftyp':
-        candidates = [".mp4", ".mov", ".m4v"]
+    elif len(video_content) > 12 and video_content[4:8] == b'ftyp':
+        if video_content[8:12] in (b'avif', b'avis', b'heic', b'heix', b'hevc', b'hevx', b'mif1', b'msf1'):
+            candidates = [".avif", ".heic", ".mp4", ".mov"]
+        else:
+            candidates = [".mp4", ".mov", ".m4v"]
     else:
         candidates = [ext, ".webm", ".mp4", ".avi", ".mov"]
 
@@ -71,24 +89,76 @@ def download_and_resize_image(url, max_retries=3):
     """Download an image or video frame and resize it with retries."""
     for attempt in range(max_retries):
         try:
-            # Build headers with domain-specific referer to bypass CDN anti-hotlinking
-            req_headers = HEADERS.copy()
-            if 'mazoku.cc' in url:
-                req_headers['Referer'] = 'https://mazoku.cc/'
+            current_url = url.strip()
+            if current_url.startswith('//'):
+                current_url = 'https:' + current_url
 
-            response = requests.get(url, headers=req_headers, stream=True, timeout=12, allow_redirects=True, verify=False)
-            if response.status_code == 403:
-                req_headers['Referer'] = 'https://discord.com/'
-                response = requests.get(url, headers=req_headers, stream=True, timeout=12, allow_redirects=True, verify=False)
-            response.raise_for_status()
+            if current_url.lower().startswith('data:'):
+                header, data_part = current_url.split(',', 1)
+                if ';base64' in header.lower():
+                    content = base64.b64decode(data_part)
+                else:
+                    content = unquote(data_part).encode('utf-8')
+                content_type = header[5:].split(';', 1)[0].lower()
+            else:
+                # Build headers with domain-specific referer to bypass CDN anti-hotlinking
+                req_headers = HEADERS.copy()
+                if 'mazoku.cc' in current_url:
+                    req_headers['Referer'] = 'https://mazoku.cc/'
 
-            content = response.content
+                response = requests.get(current_url, headers=req_headers, stream=True, timeout=12, allow_redirects=True, verify=False)
+                if response.status_code == 403:
+                    req_headers['Referer'] = 'https://discord.com/'
+                    response = requests.get(current_url, headers=req_headers, stream=True, timeout=12, allow_redirects=True, verify=False)
+                if response.status_code == 403:
+                    parsed = urlparse(current_url)
+                    req_headers['Referer'] = f"{parsed.scheme}://{parsed.netloc}/"
+                    response = requests.get(current_url, headers=req_headers, stream=True, timeout=12, allow_redirects=True, verify=False)
+                response.raise_for_status()
+
+                content = response.content
+                content_type = response.headers.get('Content-Type', '').lower()
+
+                # Resolve indirect image webpage links (e.g. og:image / twitter:image)
+                if 'text/html' in content_type or content.lstrip()[:20].lower().startswith((b'<!doctype', b'<html')):
+                    html_text = content.decode('utf-8', errors='ignore')
+                    match = (
+                        re.search(r'<meta[^>]+(?:property|name)=["\'](?:og:image|og:image:url|og:image:secure_url|twitter:image|twitter:image:src)["\'][^>]+content=["\']([^"\']+)["\']', html_text, re.IGNORECASE)
+                        or re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|og:image:url|og:image:secure_url|twitter:image|twitter:image:src)["\']', html_text, re.IGNORECASE)
+                        or re.search(r'<link[^>]+rel=["\']image_src["\'][^>]+href=["\']([^"\']+)["\']', html_text, re.IGNORECASE)
+                    )
+                    if match:
+                        resolved_url = urljoin(response.url, html.unescape(match.group(1).strip()))
+                        if resolved_url.startswith('//'):
+                            resolved_url = 'https:' + resolved_url
+                        if resolved_url.lower().startswith('data:'):
+                            header, data_part = resolved_url.split(',', 1)
+                            content = base64.b64decode(data_part) if ';base64' in header.lower() else unquote(data_part).encode('utf-8')
+                            content_type = header[5:].split(';', 1)[0].lower()
+                        else:
+                            current_url = resolved_url
+                            response = requests.get(current_url, headers=req_headers, stream=True, timeout=12, allow_redirects=True, verify=False)
+                            response.raise_for_status()
+                            content = response.content
+                            content_type = response.headers.get('Content-Type', '').lower()
+
+            if cairosvg is not None and ('svg' in content_type or current_url.lower().split('?')[0].endswith('.svg') or content.lstrip()[:100].lower().startswith((b'<svg', b'<?xml'))):
+                if b'<svg' in content[:1024].lower():
+                    try:
+                        content = cairosvg.svg2png(bytestring=content)
+                    except Exception:
+                        pass
+
             img = None
 
             # 1. Try opening as a standard image / animated GIF via PIL (preserves transparency)
             try:
                 pil_img = Image.open(io.BytesIO(content))
                 pil_img.seek(0)
+                try:
+                    pil_img = ImageOps.exif_transpose(pil_img)
+                except Exception:
+                    pass
                 img = pil_img.convert("RGBA")
             except Exception:
                 img = None
@@ -97,15 +167,22 @@ def download_and_resize_image(url, max_retries=3):
             if img is None:
                 try:
                     nparr = np.frombuffer(content, np.uint8)
-                    cv_img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                    cv_img = cv2.imdecode(nparr, cv2.IMREAD_UNCHANGED)
                     if cv_img is not None:
-                        img = Image.fromarray(cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)).convert("RGBA")
+                        if cv_img.dtype == np.uint16:
+                            cv_img = (cv_img / 256).astype(np.uint8)
+                        if len(cv_img.shape) == 2:
+                            img = Image.fromarray(cv2.cvtColor(cv_img, cv2.COLOR_GRAY2RGBA))
+                        elif cv_img.shape[2] == 4:
+                            img = Image.fromarray(cv2.cvtColor(cv_img, cv2.COLOR_BGRA2RGBA))
+                        else:
+                            img = Image.fromarray(cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGBA))
                 except Exception:
                     img = None
 
             # 3. Extract as video (handles WebM/MP4 masked as .gif/.png)
             if img is None:
-                ext = os.path.splitext(url.lower().split('?')[0])[1] or '.webm'
+                ext = os.path.splitext(current_url.lower().split('?')[0])[1] or '.webm'
                 img = extract_frame_from_video(content, ext)
                 if img:
                     img = img.convert("RGBA")
